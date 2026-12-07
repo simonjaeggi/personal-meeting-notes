@@ -34,3 +34,13 @@
 .pmn-help p {
   margin: var(--size-4-1) 0;
 }
+
+.pmn-semesters {
+  width: 100%;
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+}
+
+.pmn-hint {
+  margin: 0 0 var(--size-4-2);
+}

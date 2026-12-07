@@ -1,15 +1,49 @@
 # Meetings (Obsidian plugin)
 
-Create formal and informal meeting notes from the command palette, and pick the participants from your [iCloud Contacts](https://github.com/trulsaa/obsidian-icloud-contacts) notes.
+Create formal and informal meeting notes from the command palette, and pick the participants from your [iCloud Contacts](https://github.com/trulsaa/obsidian-icloud-contacts) notes. Create lecture notes numbered by semester week, with the slides attached.
 
 ## Features
 
 - **Create formal meeting note** / **Create informal meeting note**: fuzzy-search your contacts folder to add participants, then set a title. The note gets `created`, `modified`, `tags: meeting`, `type`, `date` and `people` properties.
 - **Stub links** for people who aren't in your contacts yet. They're written as plain `[[Name]]` links without creating a file, so they resolve once the contact syncs from iCloud.
 - **Add person to current meeting**: add participants to an existing meeting note.
-- **Show people not yet in contacts**: list every stub that hasn't resolved yet.
+- **Show people not yet in contacts**: list every stub that hasn't resolved yet, in meeting participants and course lecturers.
 - **Contacts scope** in the settings: contacts folder (with autocomplete), an *Include subfolders* toggle, and excluded folders such as `Archive` or iCloud Contacts' `Deleted`. The settings show how many contacts were found.
 - Optional custom templates with `{{title}}`, `{{type}}`, `{{people}}`, `{{date}}`, `{{date:FORMAT}}`, `{{time}}` placeholders.
+
+## Lecture notes
+
+**Create lecture note** asks for the course, the topic and the slides, then creates
+`Lectures/<semester>/<course>/<date> W<week> <topic>.md`:
+
+```
+Lectures/
+  HS26/
+    Linear Algebra/
+      Linear Algebra.md                 course note: tags: course, semester, lecturer
+      2026-10-14 W5 Eigenvalues.md
+      2026-10-28 W7 Linear Algebra.md   (no topic given)
+      slides/
+        LA-04.pdf
+```
+
+- **Week numbers come from the semester calendar**, not from counting notes, so a missed lecture doesn't shift the numbering. Set your semesters in the settings, one per line:
+
+  ```
+  HS26 | 2026-09-14 | 2026-12-18 | 2026-11-02
+  FS27 | 2027-02-15 | 2027-05-28 | 2027-04-06, 2027-04-13
+  ```
+
+  Name, first day, last day, then any break dates. Week 1 is the week the semester starts in; each break date takes out the whole week (Mon–Sun) it falls in, so later weeks keep matching the official schedule. In a break week or outside every semester (e.g. exam prep) you're asked for the week number. The settings show today's semester and week.
+- **Courses** are the folders in the semester folder. Typing a new name creates the folder and a course note, and asks for the lecturer from your contacts (esc skips).
+- **Slides**: pick any PDF in the vault (the course's own PDFs come first, then the newest). It's moved to `<course>/slides/` (links are updated; can be turned off), linked as `slides` and embedded at the top of the note. Optionally an untouched `<name>.original.pdf` copy is kept, so you can write on the slides and still have a clean version, e.g. for flashcards.
+- **Previous / next**: the new note gets `previous` (the course's latest lecture note) and that note gets `next`.
+- Properties: `tags: lecture`, `course`, `semester`, `week`, `date`, `lecturer` (copied from the course note), `slides`, `previous`.
+- Optional template with `{{title}}`, `{{course}}`, `{{week}}`, `{{semester}}`, `{{lecturer}}`, `{{slides}}` (the embed), `{{previous}}`, `{{date}}`, `{{time}}`.
+
+### Writing on the slides with Apple Pencil
+
+Obsidian can't take handwriting on PDFs, but it shows annotations saved inside the PDF. Open the slides in an app that edits the file in place, e.g. Markup from the Files app or the Etch plugin, and the embed in the lecture note shows your writing. Apps that import a copy (GoodNotes, Notability) or plugins that save ink to a separate file won't show up in the embed.
 
 ## What counts as a contact
 
@@ -29,7 +63,7 @@ Meeting notes link to the file name (`[[Jane Doe]]`), so a stub like `[[Max Must
 
 ## Install
 
-Copy `main.js`, `manifest.json` and `styles.css` to `<vault>/.obsidian/plugins/personal-meeting-notes/`, then enable **Meetings** under Settings → Community plugins. Set the contacts and meetings folders in the plugin settings. Requires Obsidian 1.4.10 or later.
+Copy `main.js`, `manifest.json` and `styles.css` to `<vault>/.obsidian/plugins/personal-meeting-notes/`, then enable **Meetings** under Settings → Community plugins. Set the contacts and meetings folders in the plugin settings, and add a semester to use lecture notes. Requires Obsidian 1.4.10 or later.
 
 ---
 

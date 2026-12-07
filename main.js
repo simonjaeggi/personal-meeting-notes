@@ -23,11 +23,30 @@ const DEFAULT_SETTINGS = {
   formalTemplate: "",
   informalTemplate: "",
   openInNewTab: true,
+  lecturesFolder: "Lectures",
+  // One semester per line: "Name | start | end | optional break dates, comma-separated".
+  semesters: "",
+  lectureTemplate: "",
+  moveSlides: true,
+  keepOriginalSlides: false,
 };
 
 // Built-in note bodies. Frontmatter is added by the plugin, so templates only need the body.
-// Placeholders: {{title}} {{type}} {{people}} {{date}} {{date:FORMAT}} {{time}} {{time:FORMAT}}
+// Meetings: {{title}} {{type}} {{people}}
+// Lectures: {{title}} {{course}} {{week}} {{semester}} {{lecturer}} {{slides}} {{previous}}
+// Both: {{date}} {{date:FORMAT}} {{time}} {{time:FORMAT}}
 const DEFAULT_BODIES = {
+  lecture: [
+    "{{slides}}",
+    "",
+    "## Key points",
+    "- ",
+    "## Questions",
+    "- ",
+    "## To review",
+    "- [ ] ",
+    "",
+  ].join("\n"),
   formal: [
     "## Agenda",
     "- ",
@@ -61,6 +80,73 @@ const formatList = (names) =>
     ? names.join("")
     : names.slice(0, -1).join(", ") + " & " + names[names.length - 1];
 
+const hasTag = (fm, tag) => toArray(fm?.tags).some((t) => String(t).replace(/^#/, "") === tag);
+
+// ---------- semesters ----------
+// Days are handled as UTC midnights so week maths isn't thrown off by daylight saving.
+
+const DAY = 86400000;
+
+// "2026-09-14" -> Date, or null if it isn't a real calendar date.
+const parseDay = (s) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+  const d = new Date(`${s}T00:00:00Z`);
+  return isNaN(d) || d.toISOString().slice(0, 10) !== s ? null : d;
+};
+
+const mondayOf = (d) => new Date(d.getTime() - ((d.getUTCDay() + 6) % 7) * DAY);
+
+const SEMESTER_FORMAT = "Name | YYYY-MM-DD | YYYY-MM-DD | optional break dates";
+
+// Parses the semesters setting. Each break date takes out the whole week (Mon–Sun) it falls in.
+function parseSemesters(text) {
+  const semesters = [];
+  const errors = [];
+  String(text || "")
+    .split("\n")
+    .forEach((raw, i) => {
+      const line = raw.trim();
+      if (!line || line.startsWith("//")) return;
+      const fail = (msg) => errors.push(`Line ${i + 1}: ${msg}`);
+      const parts = line.split("|").map((p) => p.trim());
+      if (parts.length < 3 || parts.length > 4) return fail(`expected "${SEMESTER_FORMAT}"`);
+      const [name, s, e, breaks = ""] = parts;
+      if (!name || sanitizeName(name) !== name) return fail(`"${name}" can't be used as a folder name`);
+      const start = parseDay(s);
+      const end = parseDay(e);
+      if (!start) return fail(`"${s}" isn't a date like 2026-09-14`);
+      if (!end) return fail(`"${e}" isn't a date like 2026-12-18`);
+      if (end < start) return fail("the end date is before the start date");
+      const breakWeeks = new Set();
+      for (const b of breaks.split(",").map((x) => x.trim()).filter(Boolean)) {
+        const d = parseDay(b);
+        if (!d) return fail(`break "${b}" isn't a date like 2026-11-02`);
+        breakWeeks.add(mondayOf(d).getTime());
+      }
+      if (semesters.some((x) => x.name === name)) return fail(`"${name}" is listed twice`);
+      semesters.push({ name, start, end, breakWeeks: [...breakWeeks] });
+    });
+  return { semesters, errors };
+}
+
+// The semester a day belongs to and its teaching week, counted from the semester's first week
+// with break weeks skipped. week is null in a break week or outside every semester; then the
+// semester is the latest one that has started (exam period), else the next one to start.
+function semesterWeek(semesters, day) {
+  const sem = semesters.find((s) => day >= s.start && day <= s.end);
+  if (!sem) {
+    const started = semesters.filter((s) => s.start <= day).sort((a, b) => b.start - a.start);
+    const upcoming = semesters.filter((s) => s.start > day).sort((a, b) => a.start - b.start);
+    const fallback = started[0] || upcoming[0] || null;
+    return { semester: fallback, week: null, reason: "outside" };
+  }
+  const first = mondayOf(sem.start).getTime();
+  const monday = mondayOf(day).getTime();
+  if (sem.breakWeeks.includes(monday)) return { semester: sem, week: null, reason: "break" };
+  const skipped = sem.breakWeeks.filter((b) => b >= first && b < monday).length;
+  return { semester: sem, week: Math.round((monday - first) / (7 * DAY)) + 1 - skipped, reason: null };
+}
+
 // ---------- plugin ----------
 
 module.exports = class PersonalMeetingNotes extends Plugin {
@@ -89,6 +175,12 @@ module.exports = class PersonalMeetingNotes extends Plugin {
         if (ok) this.addPeopleTo(file);
         return true;
       },
+    });
+
+    this.addCommand({
+      id: "create-lecture-note",
+      name: "Create lecture note",
+      callback: () => this.createLecture(),
     });
 
     this.addCommand({
@@ -168,13 +260,16 @@ module.exports = class PersonalMeetingNotes extends Plugin {
       });
   }
 
+  frontmatter(file) {
+    return this.app.metadataCache.getFileCache(file)?.frontmatter;
+  }
+
   isMeeting(file) {
-    const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
-    return toArray(fm?.tags).some((t) => String(t).replace(/^#/, "") === "meeting");
+    return hasTag(this.frontmatter(file), "meeting");
   }
 
   // Resolves to an array of link texts, or null if cancelled.
-  pickPeople(initial = []) {
+  pickPeople(initial = [], placeholder = "Who was part? Type a name…") {
     if (!this.contactsFolderExists()) {
       new Notice(
         `Contacts folder "${this.settings.contactsFolder}" not found. Set it in Settings → Meetings. You can still add people as stubs.`,
@@ -184,7 +279,7 @@ module.exports = class PersonalMeetingNotes extends Plugin {
     return new Promise((resolve) => {
       const selected = [...initial];
       const open = () =>
-        new PersonSuggestModal(this.app, this, selected, (result) => {
+        new PersonSuggestModal(this.app, this, selected, placeholder, (result) => {
           if (result.kind === "cancel") return resolve(null);
           if (result.kind === "done") return resolve(selected);
           const link = sanitizeName(result.link);
@@ -256,9 +351,10 @@ module.exports = class PersonalMeetingNotes extends Plugin {
   async showMissing() {
     const missing = new Map();
     for (const f of this.app.vault.getMarkdownFiles()) {
-      if (!this.isMeeting(f)) continue;
-      const fm = this.app.metadataCache.getFileCache(f)?.frontmatter;
-      for (const raw of toArray(fm?.people)) {
+      const fm = this.frontmatter(f);
+      // Meeting participants, and lecturers on course notes (lecture notes repeat those).
+      const people = hasTag(fm, "meeting") ? fm.people : hasTag(fm, "course") ? fm.lecturer : null;
+      for (const raw of toArray(people)) {
         if (typeof raw !== "string") continue;
         const link = stripLink(raw);
         if (!link || this.app.metadataCache.getFirstLinkpathDest(link, f.path)) continue;
@@ -268,28 +364,227 @@ module.exports = class PersonalMeetingNotes extends Plugin {
       }
     }
     if (!missing.size) {
-      new Notice("Everyone in your meeting notes has a contact note.");
+      new Notice("Everyone in your meeting and course notes has a contact note.");
       return;
     }
     new MissingPeopleModal(this.app, [...missing.values()]).open();
   }
 
   async renderBody(type, ctx) {
+    const peopleList = ctx.people.length ? ctx.people.map((p) => `- [[${p}]]`).join("\n") : "- ";
+    const key = type === "formal" ? "formalTemplate" : "informalTemplate";
+    return this.renderTemplate(key, type, ctx.date, { title: ctx.title, type, people: peopleList });
+  }
+
+  // Reads the template set under settings[key] (or the built-in body) and fills in the
+  // placeholders. Unknown {{placeholders}} are left as they are.
+  async renderTemplate(key, type, date, vars) {
     let tpl = DEFAULT_BODIES[type];
-    const tplPath = (type === "formal" ? this.settings.formalTemplate : this.settings.informalTemplate).trim();
+    const tplPath = (this.settings[key] || "").trim();
     if (tplPath) {
       const p = normalizePath(tplPath.endsWith(".md") ? tplPath : `${tplPath}.md`);
       const f = this.app.vault.getAbstractFileByPath(p);
       if (f instanceof TFile) tpl = await this.app.vault.read(f);
-      else new Notice(`Meeting template not found: ${p}. Using the built-in one.`);
+      else new Notice(`Template not found: ${p}. Using the built-in one.`);
     }
-    const peopleList = ctx.people.length ? ctx.people.map((p) => `- [[${p}]]`).join("\n") : "- ";
     return tpl
-      .replace(/{{title}}/g, () => ctx.title)
-      .replace(/{{type}}/g, () => type)
-      .replace(/{{people}}/g, () => peopleList)
-      .replace(/{{date(?::([^}]+))?}}/g, (_, fmt) => ctx.date.format(fmt || "YYYY-MM-DD"))
-      .replace(/{{time(?::([^}]+))?}}/g, (_, fmt) => ctx.date.format(fmt || "HH:mm"));
+      .replace(/{{date(?::([^}]+))?}}/g, (_, fmt) => date.format(fmt || "YYYY-MM-DD"))
+      .replace(/{{time(?::([^}]+))?}}/g, (_, fmt) => date.format(fmt || "HH:mm"))
+      .replace(/{{(\w+)}}/g, (m, k) => (k in vars ? vars[k] : m))
+      .replace(/^\n+/, ""); // e.g. an empty {{slides}} on the first line
+  }
+
+  // ---------- lectures ----------
+
+  lecturesRoot() {
+    const p = normalizePath((this.settings.lecturesFolder || "").trim() || "/");
+    return p === "/" ? "" : p;
+  }
+
+  semesterFolder(semester) {
+    const root = this.lecturesRoot();
+    return root ? `${root}/${semester.name}` : semester.name;
+  }
+
+  // Courses are the subfolders of the semester folder. The course note inside has the
+  // course's name, e.g. Lectures/HS26/Linear Algebra/Linear Algebra.md.
+  getCourses(semester) {
+    const folder = this.app.vault.getAbstractFileByPath(this.semesterFolder(semester));
+    if (!(folder instanceof TFolder)) return [];
+    return folder.children
+      .filter((c) => c instanceof TFolder)
+      .map((c) => this.courseAt(c.path, c.name))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  courseAt(folder, name) {
+    const file = this.app.vault.getAbstractFileByPath(`${folder}/${name}.md`);
+    return { name, folder, file: file instanceof TFile ? file : null };
+  }
+
+  pickCourse(semester) {
+    return new Promise((resolve) =>
+      new CourseSuggestModal(this.app, semester, this.getCourses(semester), (name) => {
+        if (name === null) return resolve(null);
+        const existing = this.getCourses(semester).find((c) => c.name === name);
+        resolve(existing || this.courseAt(`${this.semesterFolder(semester)}/${name}`, name));
+      }).open()
+    );
+  }
+
+  // Creates the course note (and folder) if it's missing, asking for the lecturer.
+  // Resolves to the course with its file, or null if cancelled.
+  async ensureCourseNote(course, semester) {
+    if (course.file) return course;
+    const lecturers = await this.pickPeople([], `Lecturer of ${course.name}? Type a name, or esc to skip…`);
+    await this.ensureFolder(course.folder);
+    const file = await this.app.vault.create(`${course.folder}/${course.name}.md`, "## Notes\n- \n");
+    const stamp = moment().format("YYYY-MM-DDTHH:mm:ssZ");
+    await this.app.fileManager.processFrontMatter(file, (fm) => {
+      fm.created = stamp;
+      fm.modified = stamp;
+      fm.tags = ["course"];
+      fm.semester = semester.name;
+      fm.lecturer = (lecturers || []).map((p) => `[[${p}]]`);
+    });
+    return { ...course, file, lecturer: (lecturers || []).map((p) => `[[${p}]]`) };
+  }
+
+  // Lecture notes whose course property links to this course note, oldest first.
+  lecturesOf(courseFile) {
+    return this.app.vault
+      .getMarkdownFiles()
+      .map((f) => ({ f, fm: this.frontmatter(f) }))
+      .filter(({ f, fm }) => {
+        if (!hasTag(fm, "lecture") || typeof fm.course !== "string") return false;
+        const dest = this.app.metadataCache.getFirstLinkpathDest(stripLink(fm.course), f.path);
+        return dest === courseFile;
+      })
+      .sort(
+        (a, b) =>
+          String(a.fm.date || "").localeCompare(String(b.fm.date || "")) ||
+          (Number(a.fm.week) || 0) - (Number(b.fm.week) || 0) ||
+          a.f.stat.ctime - b.f.stat.ctime
+      )
+      .map(({ f }) => f);
+  }
+
+  pickSlides(course) {
+    return new Promise((resolve) => new SlidesSuggestModal(this.app, course, resolve).open());
+  }
+
+  // Moves the PDF into the course's slides folder (links to it are updated by Obsidian) and
+  // optionally keeps an untouched copy next to it, for writing on the original.
+  async fileSlides(pdf, course) {
+    if (this.settings.moveSlides) {
+      const folder = `${course.folder}/slides`;
+      if (pdf.parent?.path !== folder) {
+        await this.ensureFolder(folder);
+        await this.app.fileManager.renameFile(pdf, this.uniquePath(folder, pdf.basename, "pdf"));
+      }
+    }
+    if (this.settings.keepOriginalSlides) {
+      const prefix = pdf.parent && pdf.parent.path !== "/" ? `${pdf.parent.path}/` : "";
+      const copy = normalizePath(`${prefix}${pdf.basename}.original.pdf`);
+      if (!this.app.vault.getAbstractFileByPath(copy)) await this.app.vault.copy(pdf, copy);
+    }
+    return pdf;
+  }
+
+  async createLecture() {
+    const { semesters, errors } = parseSemesters(this.settings.semesters);
+    if (errors.length) new Notice(`Semesters setting: ${errors[0]}`, 8000);
+    if (!semesters.length) {
+      new Notice("Add a semester under Settings → Meetings → Lectures first.", 8000);
+      return;
+    }
+
+    const now = moment();
+    const info = semesterWeek(semesters, parseDay(now.format("YYYY-MM-DD")));
+    const semester = info.semester;
+
+    let course = await this.pickCourse(semester);
+    if (!course) return;
+
+    let week = info.week;
+    if (week === null) {
+      const why =
+        info.reason === "break"
+          ? `Today is in a break week of ${semester.name}.`
+          : `Today is outside ${semester.name} (${semester.start.toISOString().slice(0, 10)} to ${semester.end
+              .toISOString()
+              .slice(0, 10)}).`;
+      const answer = await this.prompt({
+        heading: `${course.name}: which week?`,
+        placeholder: "Week number",
+        hint: `${why} Enter the week this lecture belongs to.`,
+      });
+      if (answer === null) return;
+      week = parseInt(answer, 10);
+      if (!(week > 0) || String(week) !== answer.trim()) {
+        new Notice(`"${answer}" isn't a week number.`);
+        return;
+      }
+    }
+
+    course = await this.ensureCourseNote(course, semester);
+    if (!course) return;
+
+    const topic = await this.prompt({
+      heading: `${course.name} · Week ${week}: topic`,
+      placeholder: "Topic (optional)",
+    });
+    if (topic === null) return;
+
+    let slides = await this.pickSlides(course);
+    if (slides) slides = await this.fileSlides(slides, course);
+
+    const title = sanitizeName(topic) || course.name;
+    const date = now.format("YYYY-MM-DD");
+    const path = this.uniquePath(course.folder, sanitizeName(`${date} W${week} ${title}`));
+    const previous = this.lecturesOf(course.file).filter((f) => f.path !== path).pop() || null;
+
+    const link = (f, from) => `[[${this.app.metadataCache.fileToLinktext(f, from)}]]`;
+    const courseFm = this.frontmatter(course.file) || {};
+    const lecturer = course.lecturer || toArray(courseFm.lecturer).filter((l) => typeof l === "string");
+    const slidesLink = slides ? this.app.metadataCache.fileToLinktext(slides, path, false) : null;
+
+    const body = await this.renderTemplate("lectureTemplate", "lecture", now, {
+      title,
+      course: link(course.file, path),
+      week: String(week),
+      semester: semester.name,
+      lecturer: lecturer.join(", "),
+      slides: slidesLink ? `![[${slidesLink}]]` : "",
+      previous: previous ? link(previous, path) : "",
+    });
+    const file = await this.app.vault.create(path, body);
+
+    const stamp = now.format("YYYY-MM-DDTHH:mm:ssZ");
+    await this.app.fileManager.processFrontMatter(file, (fm) => {
+      if (fm.created == null) fm.created = stamp;
+      fm.modified = stamp;
+      const tags = toArray(fm.tags).map(String);
+      if (!tags.includes("lecture")) tags.push("lecture");
+      fm.tags = tags;
+      fm.course = link(course.file, path);
+      fm.semester = semester.name;
+      fm.week = week;
+      fm.date = date;
+      if (lecturer.length) fm.lecturer = lecturer;
+      if (slidesLink) fm.slides = `[[${slidesLink}]]`;
+      if (previous) fm.previous = link(previous, path);
+    });
+
+    if (previous) {
+      await this.app.fileManager.processFrontMatter(previous, (fm) => {
+        if (fm.next == null || fm.next === "") fm.next = link(file, previous.path);
+      });
+    }
+
+    const leaf = this.app.workspace.getLeaf(this.settings.openInNewTab ? "tab" : false);
+    await leaf.openFile(file);
+    this.placeCursor(leaf);
   }
 
   async ensureFolder(folder) {
@@ -301,11 +596,11 @@ module.exports = class PersonalMeetingNotes extends Plugin {
     }
   }
 
-  uniquePath(folder, base) {
+  uniquePath(folder, base, ext = "md") {
     const prefix = folder === "/" ? "" : `${folder}/`;
-    let path = normalizePath(`${prefix}${base}.md`);
+    let path = normalizePath(`${prefix}${base}.${ext}`);
     for (let i = 2; this.app.vault.getAbstractFileByPath(path); i++) {
-      path = normalizePath(`${prefix}${base} ${i}.md`);
+      path = normalizePath(`${prefix}${base} ${i}.${ext}`);
     }
     return path;
   }
@@ -328,7 +623,7 @@ module.exports = class PersonalMeetingNotes extends Plugin {
 // ---------- modals ----------
 
 class PersonSuggestModal extends SuggestModal {
-  constructor(app, plugin, selected, onResult) {
+  constructor(app, plugin, selected, placeholder, onResult) {
     super(app);
     this.selected = selected;
     this.onResult = onResult;
@@ -337,9 +632,7 @@ class PersonSuggestModal extends SuggestModal {
     this.limit = 50;
     this.emptyStateText = "No matches";
     this.setPlaceholder(
-      selected.length
-        ? `Added: ${formatList(selected.map(displayName))}. Add another…`
-        : "Who was part? Type a name…"
+      selected.length ? `Added: ${formatList(selected.map(displayName))}. Add another…` : placeholder
     );
     this.setInstructions([
       { command: "↑↓", purpose: "navigate" },
@@ -420,17 +713,19 @@ class PersonSuggestModal extends SuggestModal {
 }
 
 class TextPromptModal extends Modal {
-  constructor(app, { heading, placeholder = "", value = "" }, onResult) {
+  constructor(app, { heading, placeholder = "", value = "", hint = "" }, onResult) {
     super(app);
     this.heading = heading;
     this.placeholder = placeholder;
     this.value = value;
+    this.hint = hint;
     this.onResult = onResult;
     this.submitted = false;
   }
 
   onOpen() {
     this.titleEl.setText(this.heading);
+    if (this.hint) this.contentEl.createEl("p", { text: this.hint, cls: "pmn-muted pmn-hint" });
     const input = this.contentEl.createEl("input", {
       type: "text",
       cls: "pmn-input",
@@ -463,7 +758,7 @@ class MissingPeopleModal extends SuggestModal {
   constructor(app, entries) {
     super(app);
     this.entries = entries.sort((a, b) => a.name.localeCompare(b.name));
-    this.setPlaceholder("People in meeting notes without a contact note");
+    this.setPlaceholder("People in meeting and course notes without a contact note");
     this.setInstructions([{ command: "↵", purpose: "open latest meeting with them" }]);
   }
 
@@ -475,12 +770,124 @@ class MissingPeopleModal extends SuggestModal {
   renderSuggestion(entry, el) {
     el.createDiv({ text: entry.name });
     const n = entry.files.length;
-    el.createEl("small", { text: `${n} meeting${n === 1 ? "" : "s"}`, cls: "pmn-muted" });
+    el.createEl("small", { text: `${n} note${n === 1 ? "" : "s"}`, cls: "pmn-muted" });
   }
 
   onChooseSuggestion(entry) {
     const latest = [...entry.files].sort((a, b) => b.stat.ctime - a.stat.ctime)[0];
     this.app.workspace.getLeaf(false).openFile(latest);
+  }
+}
+
+// Picks a course from the semester folder, or names a new one. Resolves to a name or null.
+class CourseSuggestModal extends SuggestModal {
+  constructor(app, semester, courses, onResult) {
+    super(app);
+    this.courses = courses;
+    this.onResult = onResult;
+    this.chosen = false;
+    this.emptyStateText = "Type a course name";
+    this.setPlaceholder(
+      courses.length ? `Which course? (${semester.name})` : `First course of ${semester.name}? Type its name…`
+    );
+    this.setInstructions([
+      { command: "↑↓", purpose: "navigate" },
+      { command: "↵", purpose: "choose" },
+      { command: "esc", purpose: "cancel" },
+    ]);
+  }
+
+  getSuggestions(query) {
+    const q = query.trim();
+    if (!q) return this.courses.map((c) => ({ kind: "course", course: c }));
+    const fuzzy = prepareFuzzySearch(q);
+    const matches = this.courses
+      .map((c) => ({ kind: "course", course: c, m: fuzzy(c.name) }))
+      .filter((x) => x.m)
+      .sort((a, b) => b.m.score - a.m.score);
+    const name = sanitizeName(q);
+    if (name && !this.courses.some((c) => c.name.toLowerCase() === name.toLowerCase())) {
+      matches.push({ kind: "new", name });
+    }
+    return matches;
+  }
+
+  renderSuggestion(item, el) {
+    if (item.kind === "course") {
+      el.createDiv({ text: item.course.name });
+      if (!item.course.file) el.createEl("small", { text: "No course note yet", cls: "pmn-muted" });
+    } else {
+      el.addClass("pmn-stub");
+      el.createDiv({ text: `+ New course “${item.name}”` });
+      el.createEl("small", { text: "Creates its folder and course note", cls: "pmn-muted" });
+    }
+  }
+
+  selectSuggestion(value, evt) {
+    this.chosen = true;
+    super.selectSuggestion(value, evt);
+  }
+
+  onChooseSuggestion(item) {
+    this.onResult(item.kind === "course" ? item.course.name : item.name);
+  }
+
+  onClose() {
+    if (!this.chosen) this.onResult(null);
+  }
+}
+
+// Picks the slides PDF: the course's own PDFs first, then the rest of the vault, newest first.
+// Resolves to a TFile, or null for no slides (esc also means no slides).
+class SlidesSuggestModal extends SuggestModal {
+  constructor(app, course, onResult) {
+    super(app);
+    this.onResult = onResult;
+    this.chosen = false;
+    this.limit = 50;
+    const inCourse = (f) => f.path.startsWith(course.folder + "/");
+    this.pdfs = app.vault
+      .getFiles()
+      .filter((f) => f.extension === "pdf" && !f.basename.endsWith(".original"))
+      .sort((a, b) => Number(inCourse(b)) - Number(inCourse(a)) || b.stat.mtime - a.stat.mtime);
+    this.setPlaceholder(`Slides for ${course.name}? Type to search PDFs…`);
+    this.setInstructions([
+      { command: "↵", purpose: "choose" },
+      { command: "esc", purpose: "no slides" },
+    ]);
+  }
+
+  getSuggestions(query) {
+    const q = query.trim();
+    if (!q) return [{ kind: "none" }, ...this.pdfs.map((f) => ({ kind: "pdf", file: f }))];
+    const fuzzy = prepareFuzzySearch(q);
+    return this.pdfs
+      .map((f) => ({ kind: "pdf", file: f, m: fuzzy(f.path) }))
+      .filter((x) => x.m)
+      .sort((a, b) => b.m.score - a.m.score);
+  }
+
+  renderSuggestion(item, el) {
+    if (item.kind === "none") {
+      el.addClass("pmn-done");
+      el.setText("No slides");
+      return;
+    }
+    el.createDiv({ text: item.file.basename });
+    el.createEl("small", { text: item.file.parent?.path || "/", cls: "pmn-muted" });
+  }
+
+  selectSuggestion(value, evt) {
+    this.chosen = true;
+    super.selectSuggestion(value, evt);
+  }
+
+  onChooseSuggestion(item) {
+    this.onResult(item.kind === "pdf" ? item.file : null);
+  }
+
+  onClose() {
+    if (!this.chosen) this.onResult(null);
   }
 }
 
@@ -525,10 +932,11 @@ class MeetingSettingTab extends PluginSettingTab {
     const plugin = this.plugin;
     containerEl.empty();
 
+    const statusUpdaters = [];
     const save = async (key, value) => {
       plugin.settings[key] = value;
       await plugin.saveSettings();
-      updateStatus();
+      statusUpdaters.forEach((f) => f());
     };
 
     // ----- Contacts -----
@@ -593,6 +1001,7 @@ class MeetingSettingTab extends PluginSettingTab {
           (sample ? `: ${sample}${contacts.length > 5 ? ", …" : ""}` : ".")
       );
     };
+    statusUpdaters.push(updateStatus);
     updateStatus();
 
     // ----- Meetings -----
@@ -623,8 +1032,80 @@ class MeetingSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Open in new tab")
+      .setDesc("Applies to meeting and lecture notes.")
       .addToggle((t) =>
         t.setValue(plugin.settings.openInNewTab).onChange((v) => save("openInNewTab", v))
+      );
+
+    // ----- Lectures -----
+    new Setting(containerEl).setName("Lectures").setHeading();
+
+    new Setting(containerEl)
+      .setName("Lectures folder")
+      .setDesc("Notes go to <folder>/<semester>/<course>/. Each course folder holds a course note of the same name.")
+      .addText((t) => {
+        t.setPlaceholder("Lectures")
+          .setValue(plugin.settings.lecturesFolder)
+          .onChange((v) => save("lecturesFolder", v.trim()));
+        new FolderInputSuggest(this.app, t.inputEl);
+      });
+
+    const semDesc = createFragment((f) => {
+      f.appendText("One semester per line: ");
+      f.createEl("code", { text: SEMESTER_FORMAT });
+      f.appendText(". Lecture notes are numbered by teaching week. Each break date skips the whole week it falls in. Example: ");
+      f.createEl("code", { text: "HS26 | 2026-09-14 | 2026-12-18 | 2026-11-02" });
+    });
+    new Setting(containerEl)
+      .setName("Semesters")
+      .setDesc(semDesc)
+      .addTextArea((t) => {
+        t.setPlaceholder("HS26 | 2026-09-14 | 2026-12-18\nFS27 | 2027-02-15 | 2027-05-28 | 2027-04-06")
+          .setValue(plugin.settings.semesters)
+          .onChange((v) => save("semesters", v));
+        t.inputEl.rows = 4;
+        t.inputEl.addClass("pmn-semesters");
+      });
+
+    const semStatus = containerEl.createDiv({ cls: "setting-item-description pmn-status" });
+    const updateSemStatus = () => {
+      semStatus.empty();
+      const { semesters, errors } = parseSemesters(plugin.settings.semesters);
+      semStatus.toggleClass("pmn-warning", errors.length > 0);
+      if (errors.length) {
+        errors.forEach((e) => semStatus.createDiv({ text: `⚠ ${e}` }));
+        return;
+      }
+      if (!semesters.length) {
+        semStatus.setText("No semesters yet. Add one to create lecture notes.");
+        return;
+      }
+      const { semester, week, reason } = semesterWeek(semesters, parseDay(moment().format("YYYY-MM-DD")));
+      semStatus.setText(
+        week !== null
+          ? `Today: ${semester.name}, week ${week}.`
+          : reason === "break"
+          ? `Today: break week in ${semester.name}. You'll be asked for the week.`
+          : `Today is outside every semester. New notes go to ${semester.name} and you'll be asked for the week.`
+      );
+    };
+    statusUpdaters.push(updateSemStatus);
+    updateSemStatus();
+
+    template("Lecture template", "lectureTemplate", "Templates/Lecture");
+
+    new Setting(containerEl)
+      .setName("Move slides into the course folder")
+      .setDesc("Moves the picked PDF to <course>/slides/. Links to it are updated.")
+      .addToggle((t) => t.setValue(plugin.settings.moveSlides).onChange((v) => save("moveSlides", v)));
+
+    new Setting(containerEl)
+      .setName("Keep an untouched copy of the slides")
+      .setDesc(
+        "Saves <name>.original.pdf next to the slides, so you can write on the PDF and still have a clean version (e.g. for flashcards)."
+      )
+      .addToggle((t) =>
+        t.setValue(plugin.settings.keepOriginalSlides).onChange((v) => save("keepOriginalSlides", v))
       );
   }
 }

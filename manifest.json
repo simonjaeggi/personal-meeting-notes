@@ -1,9 +1,9 @@
 {
   "id": "personal-meeting-notes",
   "name": "Meetings",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "minAppVersion": "1.4.10",
-  "description": "Create formal and informal meeting notes and pick participants from your iCloud Contacts notes, with stub links for people not synced yet.",
+  "description": "Create meeting notes with participants from your iCloud Contacts notes, and lecture notes numbered by semester week with linked slides.",
   "author": "Simon Jäggi",
   "isDesktopOnly": false
 }
