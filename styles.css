@@ -19,7 +19,39 @@
 }
 
 .pmn-status {
-  padding: var(--size-4-2) 0 var(--size-4-4);
+  margin-top: var(--size-4-2);
+  color: var(--text-normal);
+}
+
+.pmn-preview code {
+  display: block;
+  width: fit-content;
+  margin-top: var(--size-2-1);
+  color: var(--text-muted);
+}
+
+/* Folder and template paths: wide enough to read the whole path. */
+.pmn-path .setting-item-control {
+  flex: 0 1 22em;
+}
+
+.pmn-path .setting-item-control input {
+  width: 100%;
+}
+
+/* Semesters: description on top, full-width text area below. */
+.pmn-stacked {
+  flex-wrap: wrap;
+}
+
+.pmn-stacked .setting-item-info {
+  flex: 1 1 100%;
+  margin-inline-end: 0;
+}
+
+.pmn-stacked .setting-item-control {
+  flex: 1 1 100%;
+  margin-top: var(--size-4-2);
 }
 
 .pmn-warning {
@@ -37,6 +69,7 @@
 
 .pmn-semesters {
   width: 100%;
+  min-height: 7em;
   font-family: var(--font-monospace);
   font-size: var(--font-ui-smaller);
 }

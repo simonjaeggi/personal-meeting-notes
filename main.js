@@ -27,6 +27,9 @@ const DEFAULT_SETTINGS = {
   // One semester per line: "Name | start | end | optional break dates, comma-separated".
   semesters: "",
   lectureTemplate: "",
+  // Empty: slides go to <course>/slides/. Set: <slidesFolder>/<semester>/<course>/.
+  slidesFolder: "",
+  createSlidesFolder: true,
   moveSlides: true,
   keepOriginalSlides: false,
 };
@@ -417,6 +420,12 @@ module.exports = class PersonalMeetingNotes extends Plugin {
       .sort((a, b) => a.name.localeCompare(b.name));
   }
 
+  slidesFolderFor(semester, course) {
+    const root = normalizePath((this.settings.slidesFolder || "").trim() || "/");
+    if (root === "/") return `${course.folder}/slides`;
+    return `${root}/${semester.name}/${course.name}`;
+  }
+
   courseAt(folder, name) {
     const file = this.app.vault.getAbstractFileByPath(`${folder}/${name}.md`);
     return { name, folder, file: file instanceof TFile ? file : null };
@@ -438,6 +447,7 @@ module.exports = class PersonalMeetingNotes extends Plugin {
     if (course.file) return course;
     const lecturers = await this.pickPeople([], `Lecturer of ${course.name}? Type a name, or esc to skip…`);
     await this.ensureFolder(course.folder);
+    if (this.settings.createSlidesFolder) await this.ensureFolder(this.slidesFolderFor(semester, course));
     const file = await this.app.vault.create(`${course.folder}/${course.name}.md`, "## Notes\n- \n");
     const stamp = moment().format("YYYY-MM-DDTHH:mm:ssZ");
     await this.app.fileManager.processFrontMatter(file, (fm) => {
@@ -469,15 +479,16 @@ module.exports = class PersonalMeetingNotes extends Plugin {
       .map(({ f }) => f);
   }
 
-  pickSlides(course) {
-    return new Promise((resolve) => new SlidesSuggestModal(this.app, course, resolve).open());
+  pickSlides(course, semester) {
+    const folders = [course.folder, this.slidesFolderFor(semester, course)];
+    return new Promise((resolve) => new SlidesSuggestModal(this.app, course, folders, resolve).open());
   }
 
   // Moves the PDF into the course's slides folder (links to it are updated by Obsidian) and
   // optionally keeps an untouched copy next to it, for writing on the original.
-  async fileSlides(pdf, course) {
+  async fileSlides(pdf, course, semester) {
     if (this.settings.moveSlides) {
-      const folder = `${course.folder}/slides`;
+      const folder = this.slidesFolderFor(semester, course);
       if (pdf.parent?.path !== folder) {
         await this.ensureFolder(folder);
         await this.app.fileManager.renameFile(pdf, this.uniquePath(folder, pdf.basename, "pdf"));
@@ -536,8 +547,8 @@ module.exports = class PersonalMeetingNotes extends Plugin {
     });
     if (topic === null) return;
 
-    let slides = await this.pickSlides(course);
-    if (slides) slides = await this.fileSlides(slides, course);
+    let slides = await this.pickSlides(course, semester);
+    if (slides) slides = await this.fileSlides(slides, course, semester);
 
     const title = sanitizeName(topic) || course.name;
     const date = now.format("YYYY-MM-DD");
@@ -837,15 +848,15 @@ class CourseSuggestModal extends SuggestModal {
   }
 }
 
-// Picks the slides PDF: the course's own PDFs first, then the rest of the vault, newest first.
+// Picks the slides PDF: the course's own PDFs (course or slides folder) first, then the rest of the vault, newest first.
 // Resolves to a TFile, or null for no slides (esc also means no slides).
 class SlidesSuggestModal extends SuggestModal {
-  constructor(app, course, onResult) {
+  constructor(app, course, folders, onResult) {
     super(app);
     this.onResult = onResult;
     this.chosen = false;
     this.limit = 50;
-    const inCourse = (f) => f.path.startsWith(course.folder + "/");
+    const inCourse = (f) => folders.some((d) => f.path.startsWith(d + "/"));
     this.pdfs = app.vault
       .getFiles()
       .filter((f) => f.extension === "pdf" && !f.basename.endsWith(".original"))
@@ -939,6 +950,18 @@ class MeetingSettingTab extends PluginSettingTab {
       statusUpdaters.forEach((f) => f());
     };
 
+    const folderSetting = (name, desc, key, placeholder) =>
+      new Setting(containerEl)
+        .setName(name)
+        .setDesc(desc)
+        .setClass("pmn-path")
+        .addText((t) => {
+          t.setPlaceholder(placeholder)
+            .setValue(plugin.settings[key])
+            .onChange((v) => save(key, v.trim()));
+          new FolderInputSuggest(this.app, t.inputEl);
+        });
+
     // ----- Contacts -----
     new Setting(containerEl).setName("Contacts").setHeading();
 
@@ -954,15 +977,12 @@ class MeetingSettingTab extends PluginSettingTab {
       text: "No special properties are needed. The search matches the file name, plus any aliases and a text name property in the frontmatter. Meeting notes link to the file name.",
     });
 
-    new Setting(containerEl)
-      .setName("Contacts folder")
-      .setDesc("Full path from the vault root, e.g. \"People/Contacts\". Leave empty for the whole vault.")
-      .addText((t) => {
-        t.setPlaceholder("Contacts")
-          .setValue(plugin.settings.contactsFolder)
-          .onChange((v) => save("contactsFolder", v.trim()));
-        new FolderInputSuggest(this.app, t.inputEl);
-      });
+    const contactsSetting = folderSetting(
+      "Contacts folder",
+      "Full path from the vault root, e.g. \"People/Contacts\". Leave empty for the whole vault.",
+      "contactsFolder",
+      "Contacts"
+    );
 
     new Setting(containerEl)
       .setName("Include subfolders")
@@ -985,7 +1005,7 @@ class MeetingSettingTab extends PluginSettingTab {
         t.inputEl.rows = 4;
       });
 
-    const status = containerEl.createDiv({ cls: "setting-item-description pmn-status" });
+    const status = contactsSetting.descEl.createDiv({ cls: "pmn-status" });
     const updateStatus = () => {
       status.empty();
       if (!plugin.contactsFolderExists()) {
@@ -1007,20 +1027,13 @@ class MeetingSettingTab extends PluginSettingTab {
     // ----- Meetings -----
     new Setting(containerEl).setName("Meetings").setHeading();
 
-    new Setting(containerEl)
-      .setName("Meetings folder")
-      .setDesc("Where new meeting notes are created.")
-      .addText((t) => {
-        t.setPlaceholder("Meetings")
-          .setValue(plugin.settings.meetingsFolder)
-          .onChange((v) => save("meetingsFolder", v.trim()));
-        new FolderInputSuggest(this.app, t.inputEl);
-      });
+    folderSetting("Meetings folder", "Where new meeting notes are created.", "meetingsFolder", "Meetings");
 
     const template = (name, key, placeholder) =>
       new Setting(containerEl)
         .setName(name)
         .setDesc("Optional note to use as the body. Leave empty for the built-in one.")
+        .setClass("pmn-path")
         .addText((t) =>
           t
             .setPlaceholder(placeholder)
@@ -1040,34 +1053,64 @@ class MeetingSettingTab extends PluginSettingTab {
     // ----- Lectures -----
     new Setting(containerEl).setName("Lectures").setHeading();
 
-    new Setting(containerEl)
-      .setName("Lectures folder")
-      .setDesc("Notes go to <folder>/<semester>/<course>/. Each course folder holds a course note of the same name.")
-      .addText((t) => {
-        t.setPlaceholder("Lectures")
-          .setValue(plugin.settings.lecturesFolder)
-          .onChange((v) => save("lecturesFolder", v.trim()));
-        new FolderInputSuggest(this.app, t.inputEl);
-      });
+    const lecturesSetting = folderSetting(
+      "Lectures folder",
+      "Lecture notes go to <folder>/<semester>/<course>/, next to a course note named after the course.",
+      "lecturesFolder",
+      "Lectures"
+    );
+    folderSetting(
+      "Slides folder",
+      "Where slide PDFs are kept: <folder>/<semester>/<course>/. Leave empty for a slides folder inside each course folder.",
+      "slidesFolder",
+      "Inside the course folder"
+    );
 
-    const semDesc = createFragment((f) => {
-      f.appendText("One semester per line: ");
-      f.createEl("code", { text: SEMESTER_FORMAT });
-      f.appendText(". Lecture notes are numbered by teaching week. Each break date skips the whole week it falls in. Example: ");
-      f.createEl("code", { text: "HS26 | 2026-09-14 | 2026-12-18 | 2026-11-02" });
-    });
+    // Shows where a note and its slides would end up with the current settings.
+    const preview = lecturesSetting.descEl.createDiv({ cls: "pmn-status pmn-preview" });
+    const updatePreview = () => {
+      preview.empty();
+      const { semesters } = parseSemesters(plugin.settings.semesters);
+      const sem = semesters.length
+        ? semesterWeek(semesters, parseDay(moment().format("YYYY-MM-DD"))).semester
+        : { name: "HS26" };
+      const course = plugin.courseAt(`${plugin.semesterFolder(sem)}/Linear Algebra`, "Linear Algebra");
+      preview.createDiv({ text: "e.g." });
+      preview.createEl("code", { text: `${course.folder}/${moment().format("YYYY-MM-DD")} W5 Eigenvalues.md` });
+      preview.createEl("code", { text: `${plugin.slidesFolderFor(sem, course)}/LA-04.pdf` });
+    };
+    statusUpdaters.push(updatePreview);
+    updatePreview();
+
     new Setting(containerEl)
+      .setName("Create the slides folder for new courses")
+      .setDesc("Creates the course's empty slides folder right away, so you can drop PDFs into it.")
+      .addToggle((t) =>
+        t.setValue(plugin.settings.createSlidesFolder).onChange((v) => save("createSlidesFolder", v))
+      );
+
+    const semSetting = new Setting(containerEl)
       .setName("Semesters")
-      .setDesc(semDesc)
+      .setDesc(
+        createFragment((f) => {
+          f.appendText("One per line: ");
+          f.createEl("code", { text: SEMESTER_FORMAT });
+          f.appendText(
+            ". Notes are numbered by teaching week; each break date skips the whole week it falls in."
+          );
+        })
+      )
+      .setClass("pmn-stacked")
       .addTextArea((t) => {
-        t.setPlaceholder("HS26 | 2026-09-14 | 2026-12-18\nFS27 | 2027-02-15 | 2027-05-28 | 2027-04-06")
+        t.setPlaceholder("HS26 | 2026-09-14 | 2026-12-19\nFS27 | 2027-02-22 | 2027-06-04 | 2027-03-29")
           .setValue(plugin.settings.semesters)
           .onChange((v) => save("semesters", v));
-        t.inputEl.rows = 4;
+        t.inputEl.rows = 5;
         t.inputEl.addClass("pmn-semesters");
+        t.inputEl.spellcheck = false;
       });
 
-    const semStatus = containerEl.createDiv({ cls: "setting-item-description pmn-status" });
+    const semStatus = semSetting.descEl.createDiv({ cls: "pmn-status" });
     const updateSemStatus = () => {
       semStatus.empty();
       const { semesters, errors } = parseSemesters(plugin.settings.semesters);
@@ -1095,8 +1138,8 @@ class MeetingSettingTab extends PluginSettingTab {
     template("Lecture template", "lectureTemplate", "Templates/Lecture");
 
     new Setting(containerEl)
-      .setName("Move slides into the course folder")
-      .setDesc("Moves the picked PDF to <course>/slides/. Links to it are updated.")
+      .setName("Move picked slides into the slides folder")
+      .setDesc("Links to the PDF are updated. Turn off to leave PDFs where they are.")
       .addToggle((t) => t.setValue(plugin.settings.moveSlides).onChange((v) => save("moveSlides", v)));
 
     new Setting(containerEl)
