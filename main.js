@@ -27,7 +27,7 @@ const DEFAULT_SETTINGS = {
   // One semester per line: "Name | start | end | optional break dates, comma-separated".
   semesters: "",
   lectureTemplate: "",
-  // Empty: slides go to <course>/slides/. Set: <slidesFolder>/<semester>/<course>/.
+  // Empty: slides go to <course>/slides/. Set: <slidesFolder>/<course>/.
   slidesFolder: "",
   createSlidesFolder: true,
   moveSlides: true,
@@ -420,10 +420,11 @@ module.exports = class PersonalMeetingNotes extends Plugin {
       .sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  slidesFolderFor(semester, course) {
+  // One slides folder per course, shared by all its lectures.
+  slidesFolderFor(course) {
     const root = normalizePath((this.settings.slidesFolder || "").trim() || "/");
     if (root === "/") return `${course.folder}/slides`;
-    return `${root}/${semester.name}/${course.name}`;
+    return `${root}/${course.name}`;
   }
 
   courseAt(folder, name) {
@@ -447,7 +448,7 @@ module.exports = class PersonalMeetingNotes extends Plugin {
     if (course.file) return course;
     const lecturers = await this.pickPeople([], `Lecturer of ${course.name}? Type a name, or esc to skip…`);
     await this.ensureFolder(course.folder);
-    if (this.settings.createSlidesFolder) await this.ensureFolder(this.slidesFolderFor(semester, course));
+    if (this.settings.createSlidesFolder) await this.ensureFolder(this.slidesFolderFor(course));
     const file = await this.app.vault.create(`${course.folder}/${course.name}.md`, "## Notes\n- \n");
     const stamp = moment().format("YYYY-MM-DDTHH:mm:ssZ");
     await this.app.fileManager.processFrontMatter(file, (fm) => {
@@ -479,16 +480,16 @@ module.exports = class PersonalMeetingNotes extends Plugin {
       .map(({ f }) => f);
   }
 
-  pickSlides(course, semester) {
-    const folders = [course.folder, this.slidesFolderFor(semester, course)];
+  pickSlides(course) {
+    const folders = [course.folder, this.slidesFolderFor(course)];
     return new Promise((resolve) => new SlidesSuggestModal(this.app, course, folders, resolve).open());
   }
 
   // Moves the PDF into the course's slides folder (links to it are updated by Obsidian) and
   // optionally keeps an untouched copy next to it, for writing on the original.
-  async fileSlides(pdf, course, semester) {
+  async fileSlides(pdf, course) {
     if (this.settings.moveSlides) {
-      const folder = this.slidesFolderFor(semester, course);
+      const folder = this.slidesFolderFor(course);
       if (pdf.parent?.path !== folder) {
         await this.ensureFolder(folder);
         await this.app.fileManager.renameFile(pdf, this.uniquePath(folder, pdf.basename, "pdf"));
@@ -547,8 +548,8 @@ module.exports = class PersonalMeetingNotes extends Plugin {
     });
     if (topic === null) return;
 
-    let slides = await this.pickSlides(course, semester);
-    if (slides) slides = await this.fileSlides(slides, course, semester);
+    let slides = await this.pickSlides(course);
+    if (slides) slides = await this.fileSlides(slides, course);
 
     const title = sanitizeName(topic) || course.name;
     const date = now.format("YYYY-MM-DD");
@@ -1061,7 +1062,7 @@ class MeetingSettingTab extends PluginSettingTab {
     );
     folderSetting(
       "Slides folder",
-      "Where slide PDFs are kept: <folder>/<semester>/<course>/. Leave empty for a slides folder inside each course folder.",
+      "Where slide PDFs are kept: one folder per course, <folder>/<course>/. Leave empty for a slides folder inside each course folder.",
       "slidesFolder",
       "Inside the course folder"
     );
@@ -1077,7 +1078,7 @@ class MeetingSettingTab extends PluginSettingTab {
       const course = plugin.courseAt(`${plugin.semesterFolder(sem)}/Linear Algebra`, "Linear Algebra");
       preview.createDiv({ text: "e.g." });
       preview.createEl("code", { text: `${course.folder}/${moment().format("YYYY-MM-DD")} W5 Eigenvalues.md` });
-      preview.createEl("code", { text: `${plugin.slidesFolderFor(sem, course)}/LA-04.pdf` });
+      preview.createEl("code", { text: `${plugin.slidesFolderFor(course)}/LA-04.pdf` });
     };
     statusUpdaters.push(updatePreview);
     updatePreview();

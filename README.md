@@ -36,7 +36,7 @@ Lectures/
 
   Name, first day, last day, then any break dates. Week 1 is the week the semester starts in; each break date takes out the whole week (Mon–Sun) it falls in, so later weeks keep matching the official schedule. In a break week or outside every semester (e.g. exam prep) you're asked for the week number. The settings show today's semester and week.
 - **Courses** are the folders in the semester folder. Typing a new name creates the folder and a course note, asks for the lecturer from your contacts (esc skips), and creates an empty slides folder for the course (can be turned off).
-- **Slides folder**: by default each course keeps its slides in `<course>/slides/`. Set a separate *Slides folder* to keep them apart from your notes instead, as `<slides folder>/<semester>/<course>/`. The settings show an example of where a note and its slides end up.
+- **Slides folder**: by default each course keeps its slides in `<course>/slides/`. Set a separate *Slides folder* to keep them apart from your notes instead, as `<slides folder>/<course>/`, one folder per course. The settings show an example of where a note and its slides end up.
 - **Slides**: pick any PDF in the vault (the course's own PDFs come first, then the newest). It's moved to the course's slides folder (links are updated; can be turned off), linked as `slides` and embedded at the top of the note. Optionally an untouched `<name>.original.pdf` copy is kept, so you can write on the slides and still have a clean version, e.g. for flashcards.
 - **Previous / next**: the new note gets `previous` (the course's latest lecture note) and that note gets `next`.
 - Properties: `tags: lecture`, `course`, `semester`, `week`, `date`, `lecturer` (copied from the course note), `slides`, `previous`.
