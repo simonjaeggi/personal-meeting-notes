@@ -38,6 +38,8 @@ Lectures/
 - **Courses** are the folders in the semester folder. Typing a new name creates the folder and a course note, asks for the lecturer from your contacts (esc skips), and creates an empty slides folder for the course (can be turned off).
 - **Slides folder**: by default each course keeps its slides in `<course>/slides/`. Set a separate *Slides folder* to keep them apart from your notes instead, as `<slides folder>/<course>/`, one folder per course. The settings show an example of where a note and its slides end up.
 - **Slides**: pick any PDF in the vault (the course's own PDFs come first, then the newest). It's moved to the course's slides folder (links are updated; can be turned off), linked as `slides` and embedded at the top of the note. Optionally an untouched `<name>.original.pdf` copy is kept, so you can write on the slides and still have a clean version, e.g. for flashcards.
+- **Import from the device**: the slides picker also offers *Import a PDF from this device…*, which opens Finder (or Files on the iPad) and copies the chosen PDF straight into the course's slides folder.
+- **Add slides later**: *Add slides to current lecture* (on an open lecture note) picks or imports a PDF the same way, files it, and embeds it at the top of the note. A second deck is embedded below the first, and `slides` becomes a list.
 - **Previous / next**: the new note gets `previous` (the course's latest lecture note) and that note gets `next`.
 - Properties: `tags: lecture`, `course`, `semester`, `week`, `date`, `lecturer` (copied from the course note), `slides`, `previous`.
 - Optional template with `{{title}}`, `{{course}}`, `{{week}}`, `{{semester}}`, `{{lecturer}}`, `{{slides}}` (the embed), `{{previous}}`, `{{date}}`, `{{time}}`.

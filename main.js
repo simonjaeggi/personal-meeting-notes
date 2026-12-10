@@ -83,6 +83,26 @@ const formatList = (names) =>
     ? names.join("")
     : names.slice(0, -1).join(", ") + " & " + names[names.length - 1];
 
+// Opens the system file picker (Finder, or Files on iPad). Must be called straight from a click
+// or key press. Resolves to the chosen File, or null if the picker was dismissed.
+const pickDeviceFile = (accept) =>
+  new Promise((resolve) => {
+    const input = document.body.createEl("input", { type: "file", attr: { accept, style: "position:fixed;left:-9999px;opacity:0" } });
+    let done = false;
+    const finish = (file) => {
+      if (done) return;
+      done = true;
+      input.remove();
+      resolve(file);
+    };
+    input.addEventListener("change", () => finish(input.files?.[0] || null));
+    input.addEventListener("cancel", () => finish(null));
+    input.click();
+  });
+
+// A line that is only a PDF embed, e.g. ![[LA-04.pdf]] or ![[LA-04.pdf#page=3|400]].
+const PDF_EMBED = /^!\[\[[^\]]+\.pdf(#[^\]|]*)?(\|[^\]]*)?\]\]\s*$/i;
+
 const hasTag = (fm, tag) => toArray(fm?.tags).some((t) => String(t).replace(/^#/, "") === tag);
 
 // ---------- semesters ----------
@@ -184,6 +204,18 @@ module.exports = class PersonalMeetingNotes extends Plugin {
       id: "create-lecture-note",
       name: "Create lecture note",
       callback: () => this.createLecture(),
+    });
+
+    this.addCommand({
+      id: "add-slides-to-lecture",
+      name: "Add slides to current lecture",
+      checkCallback: (checking) => {
+        const file = this.app.workspace.getActiveFile();
+        const ok = file && hasTag(this.frontmatter(file), "lecture");
+        if (checking) return !!ok;
+        if (ok) this.addSlidesTo(file);
+        return true;
+      },
     });
 
     this.addCommand({
@@ -480,9 +512,80 @@ module.exports = class PersonalMeetingNotes extends Plugin {
       .map(({ f }) => f);
   }
 
-  pickSlides(course) {
+  // Resolves to a PDF in the vault, { upload: Promise<File|null> } for a file from the device,
+  // or null for none.
+  pickSlides(course, allowNone = true) {
     const folders = [course.folder, this.slidesFolderFor(course)];
-    return new Promise((resolve) => new SlidesSuggestModal(this.app, course, folders, resolve).open());
+    return new Promise((resolve) =>
+      new SlidesSuggestModal(this.app, course, folders, allowNone, resolve).open()
+    );
+  }
+
+  // Asks for the slides and files them: a vault PDF is moved to the slides folder (if that's
+  // on), a PDF from the device is copied there. Resolves to the TFile, or null.
+  async chooseSlides(course, allowNone = true) {
+    const choice = await this.pickSlides(course, allowNone);
+    if (!choice) return null;
+    const pdf = choice instanceof TFile ? choice : await this.importSlides(await choice.upload, course);
+    return pdf ? this.fileSlides(pdf, course) : null;
+  }
+
+  async importSlides(file, course) {
+    if (!file) return null;
+    const folder = this.slidesFolderFor(course);
+    await this.ensureFolder(folder);
+    const base = sanitizeName(file.name.replace(/\.pdf$/i, "")) || "Slides";
+    const pdf = await this.app.vault.createBinary(this.uniquePath(folder, base, "pdf"), await file.arrayBuffer());
+    new Notice(`Imported ${pdf.name} to ${folder}`);
+    return pdf;
+  }
+
+  // The course a lecture note belongs to: its course link, else the folder it's in.
+  courseOfLecture(file) {
+    const fm = this.frontmatter(file) || {};
+    const dest =
+      typeof fm.course === "string"
+        ? this.app.metadataCache.getFirstLinkpathDest(stripLink(fm.course), file.path)
+        : null;
+    if (dest instanceof TFile) return { name: dest.basename, folder: dest.parent.path, file: dest };
+    const folder = file.parent?.path || "/";
+    return { name: file.parent?.name || "Lectures", folder, file: null };
+  }
+
+  // Adds slides to an existing lecture note: a slides property (a list once there are several)
+  // and an embed at the top, below any slides already embedded.
+  async addSlidesTo(file) {
+    const course = this.courseOfLecture(file);
+    const pdf = await this.chooseSlides(course, false);
+    if (!pdf) return;
+    const linktext = this.app.metadataCache.fileToLinktext(pdf, file.path, false);
+    const existing = toArray(this.frontmatter(file)?.slides).filter((s) => typeof s === "string");
+    if (existing.some((s) => stripLink(s) === linktext)) {
+      new Notice(`${pdf.name} is already attached to this lecture.`);
+      return;
+    }
+
+    await this.app.vault.process(file, (text) => {
+      const head = text.match(/^---\n[\s\S]*?\n---[ \t]*(\n|$)/)?.[0] || "";
+      const lines = text.slice(head.length).split("\n");
+      let i = 0;
+      let lastEmbed = -1;
+      while (i < lines.length && (lines[i].trim() === "" || PDF_EMBED.test(lines[i]))) {
+        if (PDF_EMBED.test(lines[i])) lastEmbed = i;
+        i++;
+      }
+      const embed = `![[${linktext}]]`;
+      if (lastEmbed >= 0) lines.splice(lastEmbed + 1, 0, embed);
+      else lines.splice(0, i, embed, "");
+      return head + lines.join("\n");
+    });
+
+    await this.app.fileManager.processFrontMatter(file, (fm) => {
+      const link = `[[${linktext}]]`;
+      fm.slides = existing.length ? [...existing, link] : link;
+      fm.modified = moment().format("YYYY-MM-DDTHH:mm:ssZ");
+    });
+    new Notice(`Added ${pdf.name}`);
   }
 
   // Moves the PDF into the course's slides folder (links to it are updated by Obsidian) and
@@ -548,8 +651,7 @@ module.exports = class PersonalMeetingNotes extends Plugin {
     });
     if (topic === null) return;
 
-    let slides = await this.pickSlides(course);
-    if (slides) slides = await this.fileSlides(slides, course);
+    const slides = await this.chooseSlides(course);
 
     const title = sanitizeName(topic) || course.name;
     const date = now.format("YYYY-MM-DD");
@@ -852,8 +954,9 @@ class CourseSuggestModal extends SuggestModal {
 // Picks the slides PDF: the course's own PDFs (course or slides folder) first, then the rest of the vault, newest first.
 // Resolves to a TFile, or null for no slides (esc also means no slides).
 class SlidesSuggestModal extends SuggestModal {
-  constructor(app, course, folders, onResult) {
+  constructor(app, course, folders, allowNone, onResult) {
     super(app);
+    this.allowNone = allowNone;
     this.onResult = onResult;
     this.chosen = false;
     this.limit = 50;
@@ -865,24 +968,38 @@ class SlidesSuggestModal extends SuggestModal {
     this.setPlaceholder(`Slides for ${course.name}? Type to search PDFs…`);
     this.setInstructions([
       { command: "↵", purpose: "choose" },
-      { command: "esc", purpose: "no slides" },
+      { command: "esc", purpose: allowNone ? "no slides" : "cancel" },
     ]);
   }
 
   getSuggestions(query) {
     const q = query.trim();
-    if (!q) return [{ kind: "none" }, ...this.pdfs.map((f) => ({ kind: "pdf", file: f }))];
+    const upload = { kind: "upload" };
+    if (!q) {
+      return [
+        ...(this.allowNone ? [{ kind: "none" }] : []),
+        upload,
+        ...this.pdfs.map((f) => ({ kind: "pdf", file: f })),
+      ];
+    }
     const fuzzy = prepareFuzzySearch(q);
-    return this.pdfs
+    const matches = this.pdfs
       .map((f) => ({ kind: "pdf", file: f, m: fuzzy(f.path) }))
       .filter((x) => x.m)
       .sort((a, b) => b.m.score - a.m.score);
+    return [...matches, upload];
   }
 
   renderSuggestion(item, el) {
     if (item.kind === "none") {
       el.addClass("pmn-done");
       el.setText("No slides");
+      return;
+    }
+    if (item.kind === "upload") {
+      el.addClass("pmn-stub");
+      el.createDiv({ text: "+ Import a PDF from this device…" });
+      el.createEl("small", { text: "Copies it into the course's slides folder", cls: "pmn-muted" });
       return;
     }
     el.createDiv({ text: item.file.basename });
@@ -895,7 +1012,10 @@ class SlidesSuggestModal extends SuggestModal {
   }
 
   onChooseSuggestion(item) {
-    this.onResult(item.kind === "pdf" ? item.file : null);
+    if (item.kind === "pdf") this.onResult(item.file);
+    // The file picker has to open within this key press or tap, so it's opened here.
+    else if (item.kind === "upload") this.onResult({ upload: pickDeviceFile(".pdf,application/pdf") });
+    else this.onResult(null);
   }
 
   onClose() {
